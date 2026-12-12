@@ -32,6 +32,7 @@ Thumbs.db
 wan_models/
 checkpoints/
 output/
+/outputs/
 dataset/
 logs/
 prompts/processed/
