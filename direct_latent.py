@@ -68,6 +68,43 @@ class DirectLatent(nn.Module):
         return F.fold(patches, hw, 2, stride=2), kl
 
 
+class WanDirectLatent(DirectLatent):
+    """Single-block student with full-width Wan 1.3B projections."""
+    def __init__(self):
+        super().__init__(width=1536)
+        self.text = nn.Sequential(nn.Linear(4096, 1536), nn.GELU(approximate="tanh"),
+                                  nn.Linear(1536, 1536))
+        self.text_attn = nn.MultiheadAttention(1536, 12, batch_first=True)
+        self.spatial = nn.TransformerEncoderLayer(
+            1536, 12, 8960, dropout=0, activation=nn.GELU(approximate="tanh"),
+            batch_first=True, norm_first=True, layer_norm_eps=1e-6)
+
+    @torch.no_grad()
+    def initialize_wan(self, path):
+        from safetensors import safe_open
+
+        with safe_open(str(path), framework="pt", device="cpu") as weights:
+            read = weights.get_tensor
+            self.patch.weight.copy_(read("patch_embedding.weight").squeeze(2))
+            self.patch.bias.copy_(read("patch_embedding.bias"))
+
+            def copy_linear(layer, name):
+                layer.weight.copy_(read(name + ".weight"))
+                layer.bias.copy_(read(name + ".bias"))
+
+            for i in (0, 2):
+                copy_linear(self.text[i], f"text_embedding.{i}")
+            copy_linear(self.spatial.linear1, "blocks.0.ffn.0")
+            copy_linear(self.spatial.linear2, "blocks.0.ffn.2")
+            for layer, kind in ((self.spatial.self_attn, "self_attn"),
+                                (self.text_attn, "cross_attn")):
+                prefix = f"blocks.0.{kind}."
+                for field in ("weight", "bias"):
+                    packed = torch.cat([read(prefix + name + "." + field) for name in "qkv"])
+                    getattr(layer, "in_proj_" + field).copy_(packed)
+                copy_linear(layer.out_proj, prefix + "o")
+
+
 def main():
     from utils.dataset import LatentLMDBDataset
     from utils.wan_wrapper import WanTextEncoder
@@ -80,15 +117,19 @@ def main():
     parser.add_argument("--frames", type=int, default=12)
     parser.add_argument("--index", type=int, default=0)
     parser.add_argument("--output", default="continuation.pt")
+    parser.add_argument("--wan-weights", default="wan_models/Wan2.1-T2V-1.3B/diffusion_pytorch_model.safetensors")
     args = parser.parse_args()
     if not (Path(args.data) / "data.mdb").is_file():
         parser.error(f"Missing clean LMDB: {args.data}/data.mdb")
     dataset = LatentLMDBDataset(args.data)
-    encoder = WanTextEncoder().cuda().eval()
-    model = DirectLatent().cuda()
+    encoder = WanTextEncoder().bfloat16().cuda().eval()
     checkpoint = Path(args.checkpoint)
     if args.mode == "sample":
-        model.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True))
+        saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        model = WanDirectLatent() if "text.0.weight" in saved else DirectLatent()
+        model.load_state_dict(saved)
+        del saved
+        model.cuda()
         model.eval()
         with torch.no_grad():
             row = dataset[args.index]
@@ -101,6 +142,10 @@ def main():
                 frames.append(pred)
             torch.save(torch.stack(frames, dim=1).cpu(), args.output)
         return
+    model = WanDirectLatent()
+    model.initialize_wan(args.wan_weights)
+    print("Initialized patch/text projections, attention and FFN from Wan block 0", flush=True)
+    model.cuda()
     opt = torch.optim.AdamW(model.parameters(), lr=2e-4)
     loader = torch.utils.data.DataLoader(dataset, batch_size=1, shuffle=True)
     for epoch in range(args.epochs):
