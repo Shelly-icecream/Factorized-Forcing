@@ -85,18 +85,24 @@ class DMD(SelfForcingModel):
 
         observed = counts > 0
         batch_mean = sums / counts.clamp_min(1.0)
-        self.z_ema[observed] = (
-            self.z_ema_decay * self.z_ema[observed]
-            + (1.0 - self.z_ema_decay) * batch_mean[observed]
+        first_observation = observed & (self.z_count == 0)
+        previously_observed = observed & (self.z_count > 0)
+        self.z_ema[first_observation] = batch_mean[first_observation]
+        self.z_ema[previously_observed] = (
+            self.z_ema_decay * self.z_ema[previously_observed]
+            + (1.0 - self.z_ema_decay) * batch_mean[previously_observed]
         )
         self.z_count.add_(counts)
 
         total_count = counts.sum()
         if total_count > 0:
             global_mean = sums.sum() / total_count
-            self.z_global_ema.mul_(self.z_ema_decay).add_(
-                global_mean * (1.0 - self.z_ema_decay)
-            )
+            if self.z_global_count.item() == 0:
+                self.z_global_ema.copy_(global_mean.expand_as(self.z_global_ema))
+            else:
+                self.z_global_ema.mul_(self.z_ema_decay).add_(
+                    global_mean * (1.0 - self.z_ema_decay)
+                )
             self.z_global_count.add_(total_count)
 
     @torch.no_grad()

@@ -132,7 +132,7 @@ def _ema_overlay(generator, ema, full, signature):
                 full[name] = torch.cat([piece[:size] for piece, size in zip(received, sizes)]).reshape(shapes[name]).to(full[name].dtype)
 
 
-def export_checkpoint(checkpoint, output, use_ema=False, keep_lora=False, dtype=torch.bfloat16):
+def export_checkpoint(checkpoint, output, use_ema=None, keep_lora=False, dtype=torch.bfloat16):
     """All ranks call this with the original world size and a CPU Gloo group."""
     if not dist.is_initialized() or dist.get_backend() != "gloo":
         raise ValueError("export requires an initialized Gloo process group")
@@ -160,6 +160,8 @@ def export_checkpoint(checkpoint, output, use_ema=False, keep_lora=False, dtype=
     dist.all_gather_object(descriptions, (sorted(generator), bool(ema)))
     if any(description != descriptions[0] for description in descriptions):
         raise ValueError("generator keys or EMA availability differ across ranks")
+    if use_ema is None:
+        use_ema = bool(ema)
     if use_ema and not ema:
         raise ValueError("this checkpoint has no generator EMA; omit --use-ema")
     full = {} if rank == 0 else None
@@ -201,7 +203,10 @@ def main():
     parser = argparse.ArgumentParser(description="Export distillation training shards to inference weights on CPU")
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--output", required=True)
-    parser.add_argument("--use-ema", action="store_true")
+    parser.add_argument(
+        "--use-ema", action=argparse.BooleanOptionalAction, default=None,
+        help="Export EMA if present by default; use --no-use-ema for raw generator weights.",
+    )
     parser.add_argument("--keep-lora", action="store_true")
     parser.add_argument("--dtype", choices=("bfloat16", "float32", "float16"), default="bfloat16")
     args = parser.parse_args()

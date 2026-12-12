@@ -111,7 +111,10 @@ class Trainer:
             self.dataloader = CaptionStream(self.dataset, global_rank, self.world_size, config.seed)
             self.factorized_objective = FactorizedObjective(
                 self.model, config.image_or_video_shape, config.factorized_microbatch,
-                dict(config.factorized_component_weights), config.factorized_normalize)
+                dict(config.factorized_component_weights), config.factorized_normalize,
+                rollout_references=config.get("factorized_rollout_references", False),
+                action_teacher_only=config.get("factorized_action_teacher_only", False),
+            )
             self.checkpoint_signature = OmegaConf.to_container(config, resolve=True)
             for key in ("resume", "max_train_steps", "log_iters", "logdir", "config_name",
                         "no_save", "no_visualize", "disable_wandb", "wandb_save_dir", "data_path"):
@@ -250,7 +253,7 @@ class Trainer:
         if self.factorized:
             from utils.distillation_checkpoint import save_checkpoint
             save_checkpoint(Path(self.output_path) / f"checkpoint_{self.step:07d}",
-                self.model, self.generator_optimizer, self.critic_optimizer, self.dataloader,
+                self.model, self.generator_optimizer, self.dataloader,
                 self.step, self.checkpoint_signature,
                 self.generator_ema.state_dict() if self.generator_ema is not None else None)
             return

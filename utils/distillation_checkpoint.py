@@ -50,7 +50,7 @@ def restore_rng(state):
         torch.cuda.set_rng_state(state["cuda"])
 
 
-def save_checkpoint(path, model, generator_optimizer, fake_optimizer, stream,
+def save_checkpoint(path, model, generator_optimizer, stream,
                     step, signature, ema=None):
     path = Path(path)
     rank = dist.get_rank() if dist.is_initialized() else 0
@@ -59,7 +59,6 @@ def save_checkpoint(path, model, generator_optimizer, fake_optimizer, stream,
         raise FileExistsError(f"completed checkpoint already exists: {path}")
     path.mkdir(parents=True, exist_ok=True)
     state = {"generator": _pack(model.generator, generator_optimizer),
-             "fake": _pack(model.fake_score, fake_optimizer),
              "stream": stream.state_dict(), "rng": rng_state(), "step": step,
              "ema": ema, "signature": signature,
              "z": model.z_normalization_state_dict() if hasattr(model, "z_normalization_state_dict") else None}
@@ -87,7 +86,8 @@ def load_checkpoint(path, model, generator_optimizer, fake_optimizer, stream, si
     if state["signature"] != signature or state["step"] != metadata["step"]:
         raise ValueError("checkpoint rank file is inconsistent with its metadata")
     _restore(model.generator, generator_optimizer, state["generator"])
-    _restore(model.fake_score, fake_optimizer, state["fake"])
+    if "fake" in state:
+        _restore(model.fake_score, fake_optimizer, state["fake"])
     if state["z"] is not None:
         model.load_z_normalization_state_dict(state["z"])
     stream.load_state_dict(state["stream"])

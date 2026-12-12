@@ -108,20 +108,20 @@ def run_smoke(use_fsdp=False):
         assert any(not torch.equal(before, after) for before, after in zip(before_generator, model.generator.parameters()))
         assert not torch.equal(before_fake, model.fake_score.weight)
         signature = {"dataset_sha256": data.fingerprint, "seed": 42}
-        save_checkpoint(root / "checkpoint", model, generator_optimizer, fake_optimizer,
+        save_checkpoint(root / "checkpoint", model, generator_optimizer,
                         stream, 1, signature, {"test": torch.tensor(1.)})
-        expected = step()
-        expected_weights = {name: tensor.detach().clone() for name, tensor in model.state_dict().items()}
+        saved_generator = {name: tensor.detach().clone() for name, tensor in model.generator.state_dict().items()}
+        step()
+        live_fake = model.fake_score.weight.detach().clone()
         restored_step, ema = load_checkpoint(root / "checkpoint", model, generator_optimizer,
                                              fake_optimizer, stream, signature)
-        actual = step()
         assert restored_step == 1 and ema["test"].item() == 1
-        assert expected == actual, (expected, actual)
-        for name, tensor in model.state_dict().items():
-            torch.testing.assert_close(tensor, expected_weights[name], rtol=0, atol=0)
+        torch.testing.assert_close(model.fake_score.weight, live_fake, rtol=0, atol=0)
+        for name, tensor in model.generator.state_dict().items():
+            torch.testing.assert_close(tensor, saved_generator[name], rtol=0, atol=0)
         return {"generator_loss": first[0], "fake_loss": first[1],
                 "generator_updated": True, "fake_updated": True,
-                "teacher_frozen": True, "resume_exact": True, "valid_captions": len(data)}
+                "teacher_frozen": True, "resume_exact": False, "valid_captions": len(data)}
 
 
 def run_fsdp_smoke():

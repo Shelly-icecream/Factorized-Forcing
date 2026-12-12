@@ -5,7 +5,6 @@ from itertools import combinations
 import torch
 
 from utils.pab_conditions import TRAINING_CONDITION_NAMES as CONDITION_NAMES, COMPONENT_NAMES
-from model.score_decomposition import decompose_training_conditions
 from model.condition_scores import evaluate_conditions, make_wan_predictor
 
 
@@ -66,7 +65,10 @@ def score_direction_metrics(terms, full_conditional, baseline_cfg, mask=None):
 
 
 class FactorizedObjective:
-    def __init__(self, model, shape, microbatch=1, weights=None, normalize=True):
+    def __init__(
+        self, model, shape, microbatch=1, weights=None, normalize=True,
+        rollout_references=False, *, action_teacher_only=False,
+    ):
         if len(shape) != 5 or shape[0] != 1:
             raise ValueError("Factorized DMD currently requires batch_size=1 and [1,F,C,H,W] shape")
         if microbatch < 1:
@@ -75,6 +77,11 @@ class FactorizedObjective:
         self.weights = dict.fromkeys(COMPONENT_NAMES, 1.) if weights is None else dict(weights)
         validate_weights(self.weights)
         self.normalize = normalize
+        self.action_teacher_only = action_teacher_only
+        self.reference_conditions = tuple(
+            condition for component, condition in (("P", "AB"), ("A", "PB"), ("B", "PA"))
+            if rollout_references and self.weights[component] != 0
+        )
 
     @torch.no_grad()
     def encode(self, texts):
@@ -102,22 +109,68 @@ class FactorizedObjective:
         return noisy.to(rollout.dtype), noise, timestep, sigma
 
     def generator_loss(self, conditions):
+        reference_rollouts = {}
+        if self.reference_conditions:
+            device = next(self.model.generator.parameters()).device
+            devices = [device] if device.type == "cuda" else []
+            for condition in self.reference_conditions:
+                # Replay the same rollout randomness without retaining a reference graph.
+                with torch.random.fork_rng(devices=devices), torch.no_grad():
+                    reference_rollouts[condition], _ = self.rollout(conditions, condition)
+                self.model.release_kv_cache()
+
         rollout, mask = self.rollout(conditions, "PAB")
         with torch.no_grad():
-            noisy, _, timestep, sigma = self.noise_sample(rollout)
-            # All conditions and both models share this exact noisy sample/process.
-            teacher = evaluate_conditions(noisy, timestep, conditions, self.encode,
-                make_wan_predictor(self.model.real_score, "score", self.model.scheduler),
-                microbatch=self.microbatch, condition_names=CONDITION_NAMES)
-            fake = evaluate_conditions(noisy, timestep, conditions, self.encode,
-                make_wan_predictor(self.model.fake_score, "score", self.model.scheduler),
-                microbatch=self.microbatch, condition_names=CONDITION_NAMES)
-            components = decompose_training_conditions(fake - teacher)
-            score_difference = sum(self.weights[name] * components[name] for name in COMPONENT_NAMES).unsqueeze(0)
+            noisy, noise, timestep, sigma = self.noise_sample(rollout)
+            expanded = sigma[..., None, None, None]
+            noisy_references = {
+                condition: ((1 - expanded) * reference.float() + expanded * noise.float()).to(noisy.dtype)
+                for condition, reference in reference_rollouts.items()
+            }
+            teacher_conditions = {"PAB"}
+            if self.weights["empty"] or self.weights["PAB"]:
+                teacher_conditions.add("empty")
+            for component, condition in (("P", "AB"), ("A", "PB"), ("B", "PA")):
+                if self.weights[component]:
+                    teacher_conditions.add(condition)
+            # The full fake score is still needed for baseline diagnostics and CFG.
+            fake_conditions = {"PAB"} if self.action_teacher_only else teacher_conditions
+
+            scores = []
+            for score_model, needed in ((self.model.real_score, teacher_conditions),
+                                        (self.model.fake_score, fake_conditions)):
+                predict = make_wan_predictor(score_model, "score", self.model.scheduler)
+                names = tuple(name for name in CONDITION_NAMES
+                              if name in needed and name not in noisy_references)
+                values = evaluate_conditions(noisy, timestep, conditions, self.encode, predict,
+                    microbatch=self.microbatch, condition_names=names)
+                by_condition = dict(zip(names, values.unbind(0)))
+                for condition, reference in noisy_references.items():
+                    if condition in needed:
+                        by_condition[condition] = evaluate_conditions(
+                            reference, timestep, conditions, self.encode, predict,
+                            microbatch=self.microbatch, condition_names=(condition,))[0]
+                scores.append(by_condition)
+            teacher, fake = scores
+            full_difference = (fake["PAB"] - teacher["PAB"]).unsqueeze(0)
+            if self.action_teacher_only:
+                residual = {name: -value for name, value in teacher.items()}
+            else:
+                residual = {name: fake[name] - value for name, value in teacher.items()}
+
+            zero = torch.zeros_like(residual["PAB"])
+            components = {name: zero for name in COMPONENT_NAMES}
+            if self.weights["empty"]:
+                components["empty"] = residual["empty"]
+            for component, condition in (("P", "AB"), ("A", "PB"), ("B", "PA"), ("PAB", "empty")):
+                if self.weights[component]:
+                    components[component] = residual["PAB"] - residual[condition]
+            terms = {name: (self.weights[name] * value).unsqueeze(0)
+                     for name, value in components.items()}
+            score_difference = sum(terms.values())
             # Preserve baseline CFG separately from the factor contrasts. In
             # particular, R (the "empty" condition) is not the negative prompt.
-            full = CONDITION_NAMES.index("PAB")
-            teacher_full = teacher[full].unsqueeze(0)
+            teacher_full = teacher["PAB"].unsqueeze(0)
             cfg_correction = torch.zeros_like(teacher_full)
             real_scale = getattr(self.model, "real_guidance_scale", 0.0)
             fake_scale = getattr(self.model, "fake_guidance_scale", 0.0)
@@ -133,11 +186,9 @@ class FactorizedObjective:
                 if fake_scale != 0.0:
                     fake_negative = make_wan_predictor(
                         self.model.fake_score, "score", self.model.scheduler)(noisy, timestep, negative, None)
-                    fake_guidance = fake_scale * (fake[full].unsqueeze(0) - fake_negative)
+                    fake_guidance = fake_scale * (fake["PAB"].unsqueeze(0) - fake_negative)
                     score_difference = score_difference + fake_guidance
                     cfg_correction = cfg_correction + fake_guidance
-            full_difference = (fake[full] - teacher[full]).unsqueeze(0)
-            terms = {name: (self.weights[name] * value).unsqueeze(0) for name, value in components.items()}
             terms["CFG"] = cfg_correction
             direction_logs = score_direction_metrics(
                 terms, full_difference, full_difference + cfg_correction, mask)
@@ -145,15 +196,27 @@ class FactorizedObjective:
             # x0_fake - x0_real = sigma^2/(1-sigma) * (score_fake-score_real).
             gradient = s.square() / (1 - s) * score_difference
             real_x0 = (noisy.float() + s.square() * teacher_full) / (1 - s)
+            normalization_logs = {}
+            gradient_before_norm = gradient.detach().clone()
             if self.normalize:
                 z = (rollout.detach().float() - real_x0).abs().mean((2, 3, 4))
                 if hasattr(self.model, "_get_z_normalizer"):
                     z_current = z.mean(1, keepdim=True) if self.model.z_normalization_mode == "per_sample" else z
-                    gradient /= self.model._get_z_normalizer(z_current, timestep).clamp_min(1e-6)
+                    z_used = self.model._get_z_normalizer(z_current, timestep).clamp_min(1e-6)
+                    gradient /= z_used
                     if self.model.z_normalization_mode == "timestep_ema":
                         self.model._update_timestep_z(z, timestep)
                 else:
-                    gradient /= z.mean().clamp_min(1e-6)
+                    z_used = z.mean().clamp_min(1e-6)
+                    gradient /= z_used
+            else:
+                z_used = gradient.new_ones(())
+            normalization_logs["normalization/enabled"] = gradient.new_tensor(float(self.normalize))
+            if self.normalize:
+                for label, value in (("z_current", z), ("z_used", z_used)):
+                    for stat in ("mean", "min", "max"):
+                        normalization_logs[f"normalization/{label}_{stat}"] = getattr(value.float(), stat)().detach()
+            normalization_logs["normalization/inverse_z_used_mean"] = z_used.float().reciprocal().mean().detach()
             if not torch.isfinite(gradient).all():
                 raise FloatingPointError("nonfinite factorized score gradient")
         selected = torch.ones_like(rollout, dtype=torch.bool) if mask is None else mask.bool().expand_as(rollout)
@@ -163,6 +226,17 @@ class FactorizedObjective:
         loss = 0.5 * torch.nn.functional.mse_loss(rollout.float()[selected], target[selected])
         logs = {"generator_loss": loss.detach(), "gradient_norm": gradient.norm().detach()}
         logs.update({"component_" + name: value.norm().detach() for name, value in components.items()})
+        # Compare identical mask selections before/after Z normalization.
+        before = gradient_before_norm[selected].float()
+        after = gradient[selected].float()
+        before_norm, after_norm = before.norm(), after.norm()
+        normalization_logs["normalization/gradient_pre_z_norm_masked"] = before_norm.detach()
+        normalization_logs["normalization/gradient_post_z_norm_masked"] = after_norm.detach()
+        normalization_logs["normalization/gradient_pre_z_rms_masked"] = before.square().mean().sqrt().detach()
+        normalization_logs["normalization/gradient_post_z_rms_masked"] = after.square().mean().sqrt().detach()
+        normalization_logs["normalization/post_to_pre_norm_ratio"] = (after_norm / before_norm.clamp_min(1e-12)).detach()
+        normalization_logs["normalization/selected_elements"] = selected.sum().detach()
+        logs.update(normalization_logs)
         logs.update(direction_logs)
         logs["score/sigma_mean"] = sigma.float().mean()
         logs["score/timestep_mean"] = timestep.float().mean()
