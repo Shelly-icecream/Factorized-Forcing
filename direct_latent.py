@@ -11,7 +11,8 @@ class DirectLatent(nn.Module):
     def __init__(self, width=192, state_dim=32, text_dim=4096):
         super().__init__()
         self.patch = nn.Conv2d(16, width, 2, stride=2)
-        self.pos = nn.Linear(3, width)
+        self.legacy_state = False
+        self.pos = nn.Linear(4, width)
         self.text = nn.Linear(text_dim, width)
         self.prior = nn.Linear(2 * width, 2 * state_dim)
         self.posterior = nn.Linear(3 * width, 2 * state_dim)
@@ -23,27 +24,42 @@ class DirectLatent(nn.Module):
                                                   dropout=0, batch_first=True, norm_first=True)
         self.head = nn.Linear(width, 64)
 
-    def positions(self, grid, index):
+    @staticmethod
+    def timing(index, total_frames):
+        if not 0 <= index < total_frames:
+            raise ValueError("Frame index outside the planned sequence")
+        if total_frames == 1:
+            return 0.0, 0.0
+        return index / (total_frames - 1), 1 / (total_frames - 1)
+
+    def positions(self, grid, index, total_frames):
         h, w = grid.shape[-2:]
         y, x = torch.meshgrid(torch.linspace(-1, 1, h, device=grid.device),
                               torch.linspace(-1, 1, w, device=grid.device), indexing="ij")
-        return self.pos(torch.stack((y, x, torch.full_like(x, index / 32)), -1).reshape(h*w, 3))
+        progress, step = self.timing(index, total_frames)
+        coords = torch.stack((y, x, torch.full_like(x, progress), torch.full_like(x, step)), -1)
+        return self.pos(coords.reshape(h * w, 4))
 
-    def remember(self, history, frame, index):
+    def remember(self, history, frame, index, total_frames):
         grid = self.patch(frame)
-        tokens = grid.flatten(2).transpose(1, 2) + self.positions(grid, index)
+        tokens = grid.flatten(2).transpose(1, 2) + self.positions(grid, index, total_frames)
         key, value = self.kv(tokens).chunk(2, -1)
         # Full latest-frame detail and one summary per earlier frame.
         summaries = [] if history is None else history[2] + [
             (history[0].mean(1, keepdim=True), history[1].mean(1, keepdim=True))]
         return key, value, summaries
 
-    def forward(self, history, text, index, hw, target=None):
+    def forward(self, history, text, index, hw, total_frames, target=None):
         key, value, summaries = history
         valid = text.abs().sum(-1) > 0
         words = self.text(text)
         pooled = (words * valid.unsqueeze(-1)).sum(1) / valid.sum(1, keepdim=True).clamp_min(1)
-        context = torch.cat((value.mean(1), pooled), -1)
+        timing = value.new_tensor(self.timing(index, total_frames))
+        time_features = F.linear(timing, self.pos.weight[:, 2:])
+        summary = value.mean(1)
+        if not self.legacy_state:
+            summary = summary + time_features
+        context = torch.cat((summary, pooled), -1)
         mu, logstd = self.prior(context).chunk(2, -1)
         logstd = logstd.clamp(-6, 3)
         kl = mu.new_zeros(())
@@ -59,7 +75,7 @@ class DirectLatent(nn.Module):
         grid = value.transpose(1, 2).reshape(value.size(0), -1, h//2, w//2)
         near = F.avg_pool2d(grid, 3, 1, 1, count_include_pad=False)
         q = self.local((grid + near).flatten(2).transpose(1, 2))
-        q = q + self.positions(grid, index) + self.state(state)[:, None]
+        q = q + self.positions(grid, index, total_frames) + self.state(state)[:, None]
         keys = torch.cat([k for k, _ in summaries] + [key], 1)
         values = torch.cat([v for _, v in summaries] + [value], 1)
         q = q + F.scaled_dot_product_attention(q[:, None], keys[:, None], values[:, None])[:, 0]
@@ -119,6 +135,8 @@ def main():
     parser.add_argument("--output", default="continuation.pt")
     parser.add_argument("--wan-weights", default="wan_models/Wan2.1-T2V-1.3B/diffusion_pytorch_model.safetensors")
     args = parser.parse_args()
+    if args.frames < 1:
+        parser.error("--frames must be positive")
     if not (Path(args.data) / "data.mdb").is_file():
         parser.error(f"Missing clean LMDB: {args.data}/data.mdb")
     dataset = LatentLMDBDataset(args.data)
@@ -127,6 +145,12 @@ def main():
     if args.mode == "sample":
         saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
         model = WanDirectLatent() if "text.0.weight" in saved else DirectLatent()
+        if saved["pos.weight"].shape[1] == 3:
+            # Preserve the old checkpoint's time projection for this rollout length.
+            weights = F.pad(saved["pos.weight"], (0, 1))
+            weights[:, 2] *= (args.frames - 1) / 32
+            saved["pos.weight"] = weights
+            model.legacy_state = True
         model.load_state_dict(saved)
         del saved
         model.cuda()
@@ -137,8 +161,8 @@ def main():
             frames = [row["clean_latent"][:1].cuda()]
             history = None
             for t in range(1, args.frames):
-                history = model.remember(history, frames[-1], t-1)
-                pred, _ = model(history, text, t, frames[-1].shape[-2:])
+                history = model.remember(history, frames[-1], t-1, args.frames)
+                pred, _ = model(history, text, t, frames[-1].shape[-2:], args.frames)
                 frames.append(pred)
             torch.save(torch.stack(frames, dim=1).cpu(), args.output)
         return
@@ -156,8 +180,8 @@ def main():
             t = torch.randint(1, z.size(1), ()).item()
             history = None
             for i in range(t):
-                history = model.remember(history, z[:, i], i)
-            pred, kl = model(history, text, t, z.shape[-2:], z[:, t])
+                history = model.remember(history, z[:, i], i, z.size(1))
+            pred, kl = model(history, text, t, z.shape[-2:], z.size(1), z[:, t])
             loss = F.mse_loss(pred, z[:, t]) + 0.01 * kl
             opt.zero_grad(set_to_none=True)
             loss.backward()
