@@ -17,6 +17,7 @@ class DirectLatent(nn.Module):
             # Independent recurrence at each patch; no spatial mixing until sampling.
             self.memory = nn.GRUCell(width, state_dim)
             self.memory_proj = nn.Linear(state_dim, width)
+            self.condition_norm = nn.LayerNorm(width)
         self.pos = nn.Linear(4, width)
         self.text = nn.Linear(text_dim, width)
         self.prior = nn.Linear(2 * width, 2 * state_dim)
@@ -58,12 +59,18 @@ class DirectLatent(nn.Module):
         memory = self.memory(tokens.flatten(0, 1), previous)
         return key, value, summaries, memory.view(*tokens.shape[:2], -1)
 
-    def local_context(self, memory, grid, index, total_frames):
+    def local_context(self, memory, grid, index, total_frames, words, valid):
         h, w = grid.shape[-2:]
         spatial = memory.transpose(1, 2).reshape(memory.size(0), -1, h, w)
         neighbors = F.avg_pool2d(spatial, 3, 1, 1, count_include_pad=False)
         center = self.memory_proj(memory) + self.positions(grid, index, total_frames)
         nearby = self.memory_proj(neighbors.flatten(2).transpose(1, 2))
+        if self.condition_norm is not None:
+            # Each patch selects relevant prompt tokens before either distribution head.
+            query = self.condition_norm(center + nearby)
+            guidance, _ = self.text_attn(query, words, words, key_padding_mask=~valid,
+                                         need_weights=False)
+            center = center + guidance
         return torch.cat((center, nearby), dim=-1)
 
     def forward(self, history, text, index, hw, total_frames, target=None):
@@ -73,7 +80,7 @@ class DirectLatent(nn.Module):
         valid = text.abs().sum(-1) > 0
         words = self.text(text)
         if self.local_state:
-            context = self.local_context(history[3], grid, index, total_frames)
+            context = self.local_context(history[3], grid, index, total_frames, words, valid)
         else:
             # Legacy checkpoints sampled a single text-conditioned frame state.
             pooled = (words * valid.unsqueeze(-1)).sum(1) / valid.sum(1, keepdim=True).clamp_min(1)
@@ -173,6 +180,9 @@ def main():
         saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
         model_type = WanDirectLatent if "text.0.weight" in saved else DirectLatent
         model = model_type(local_state="memory.weight_ih" in saved)
+        if model.local_state and "condition_norm.weight" not in saved:
+            # Original local checkpoints only attended to text after sampling.
+            model.condition_norm = None
         if saved["pos.weight"].shape[1] == 3:
             # Preserve the old checkpoint's time projection for this rollout length.
             weights = F.pad(saved["pos.weight"], (0, 1))
