@@ -8,10 +8,15 @@ from torch.nn import functional as F
 
 
 class DirectLatent(nn.Module):
-    def __init__(self, width=192, state_dim=32, text_dim=4096):
+    def __init__(self, width=192, state_dim=32, text_dim=4096, local_state=True):
         super().__init__()
         self.patch = nn.Conv2d(16, width, 2, stride=2)
         self.legacy_state = False
+        self.local_state = local_state
+        if local_state:
+            # Independent recurrence at each patch; no spatial mixing until sampling.
+            self.memory = nn.GRUCell(width, state_dim)
+            self.memory_proj = nn.Linear(state_dim, width)
         self.pos = nn.Linear(4, width)
         self.text = nn.Linear(text_dim, width)
         self.prior = nn.Linear(2 * width, 2 * state_dim)
@@ -47,35 +52,57 @@ class DirectLatent(nn.Module):
         # Full latest-frame detail and one summary per earlier frame.
         summaries = [] if history is None else history[2] + [
             (history[0].mean(1, keepdim=True), history[1].mean(1, keepdim=True))]
-        return key, value, summaries
+        if not self.local_state:
+            return key, value, summaries
+        previous = None if history is None else history[3].flatten(0, 1)
+        memory = self.memory(tokens.flatten(0, 1), previous)
+        return key, value, summaries, memory.view(*tokens.shape[:2], -1)
+
+    def local_context(self, memory, grid, index, total_frames):
+        h, w = grid.shape[-2:]
+        spatial = memory.transpose(1, 2).reshape(memory.size(0), -1, h, w)
+        neighbors = F.avg_pool2d(spatial, 3, 1, 1, count_include_pad=False)
+        center = self.memory_proj(memory) + self.positions(grid, index, total_frames)
+        nearby = self.memory_proj(neighbors.flatten(2).transpose(1, 2))
+        return torch.cat((center, nearby), dim=-1)
 
     def forward(self, history, text, index, hw, total_frames, target=None):
-        key, value, summaries = history
+        key, value, summaries = history[:3]
+        h, w = hw
+        grid = value.transpose(1, 2).reshape(value.size(0), -1, h//2, w//2)
         valid = text.abs().sum(-1) > 0
         words = self.text(text)
-        pooled = (words * valid.unsqueeze(-1)).sum(1) / valid.sum(1, keepdim=True).clamp_min(1)
-        timing = value.new_tensor(self.timing(index, total_frames))
-        time_features = F.linear(timing, self.pos.weight[:, 2:])
-        summary = value.mean(1)
-        if not self.legacy_state:
-            summary = summary + time_features
-        context = torch.cat((summary, pooled), -1)
+        if self.local_state:
+            context = self.local_context(history[3], grid, index, total_frames)
+        else:
+            # Legacy checkpoints sampled a single text-conditioned frame state.
+            pooled = (words * valid.unsqueeze(-1)).sum(1) / valid.sum(1, keepdim=True).clamp_min(1)
+            timing = value.new_tensor(self.timing(index, total_frames))
+            time_features = F.linear(timing, self.pos.weight[:, 2:])
+            summary = value.mean(1)
+            if not self.legacy_state:
+                summary = summary + time_features
+            context = torch.cat((summary, pooled), -1)
         mu, logstd = self.prior(context).chunk(2, -1)
         logstd = logstd.clamp(-6, 3)
         kl = mu.new_zeros(())
         if target is not None:
-            observed = self.patch(target).mean((2, 3))
+            observed = self.patch(target)
+            if self.local_state:
+                observed = observed.flatten(2).transpose(1, 2)
+            else:
+                observed = observed.mean((2, 3))
             qm, qs = self.posterior(torch.cat((context, observed), -1)).chunk(2, -1)
             qs = qs.clamp(-6, 3)
             kl = (logstd - qs + 0.5 * ((2*(qs-logstd)).exp() +
                   ((qm-mu)*(-logstd).exp()).square() - 1)).mean()
             mu, logstd = qm, qs
         state = mu + torch.randn_like(mu) * logstd.exp()
-        h, w = hw
-        grid = value.transpose(1, 2).reshape(value.size(0), -1, h//2, w//2)
+        if not self.local_state:
+            state = state[:, None]
         near = F.avg_pool2d(grid, 3, 1, 1, count_include_pad=False)
         q = self.local((grid + near).flatten(2).transpose(1, 2))
-        q = q + self.positions(grid, index, total_frames) + self.state(state)[:, None]
+        q = q + self.positions(grid, index, total_frames) + self.state(state)
         keys = torch.cat([k for k, _ in summaries] + [key], 1)
         values = torch.cat([v for _, v in summaries] + [value], 1)
         q = q + F.scaled_dot_product_attention(q[:, None], keys[:, None], values[:, None])[:, 0]
@@ -86,8 +113,8 @@ class DirectLatent(nn.Module):
 
 class WanDirectLatent(DirectLatent):
     """Single-block student with full-width Wan 1.3B projections."""
-    def __init__(self):
-        super().__init__(width=1536)
+    def __init__(self, local_state=True):
+        super().__init__(width=1536, local_state=local_state)
         self.text = nn.Sequential(nn.Linear(4096, 1536), nn.GELU(approximate="tanh"),
                                   nn.Linear(1536, 1536))
         self.text_attn = nn.MultiheadAttention(1536, 12, batch_first=True)
@@ -144,7 +171,8 @@ def main():
     checkpoint = Path(args.checkpoint)
     if args.mode == "sample":
         saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
-        model = WanDirectLatent() if "text.0.weight" in saved else DirectLatent()
+        model_type = WanDirectLatent if "text.0.weight" in saved else DirectLatent
+        model = model_type(local_state="memory.weight_ih" in saved)
         if saved["pos.weight"].shape[1] == 3:
             # Preserve the old checkpoint's time projection for this rollout length.
             weights = F.pad(saved["pos.weight"], (0, 1))
