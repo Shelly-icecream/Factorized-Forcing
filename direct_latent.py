@@ -50,14 +50,20 @@ class DirectLatent(nn.Module):
         grid = self.patch(frame)
         tokens = grid.flatten(2).transpose(1, 2) + self.positions(grid, index, total_frames)
         key, value = self.kv(tokens).chunk(2, -1)
-        # Full latest-frame detail and one summary per earlier frame.
-        summaries = [] if history is None else history[2] + [
-            (history[0].mean(1, keepdim=True), history[1].mean(1, keepdim=True))]
+        # The latest frame stays separate for local queries. Once it ages out,
+        # retain the first frame in full and pool only intermediate frames.
+        prefix = []
+        if history is not None:
+            old_key, old_value, prefix = history[:3]
+            if prefix:
+                old_key = old_key.mean(dim=1, keepdim=True)
+                old_value = old_value.mean(dim=1, keepdim=True)
+            prefix = prefix + [(old_key, old_value)]
         if not self.local_state:
-            return key, value, summaries
+            return key, value, prefix
         previous = None if history is None else history[3].flatten(0, 1)
         memory = self.memory(tokens.flatten(0, 1), previous)
-        return key, value, summaries, memory.view(*tokens.shape[:2], -1)
+        return key, value, prefix, memory.view(*tokens.shape[:2], -1)
 
     def local_context(self, memory, grid, index, total_frames, words, valid):
         h, w = grid.shape[-2:]
@@ -74,7 +80,7 @@ class DirectLatent(nn.Module):
         return torch.cat((center, nearby), dim=-1)
 
     def forward(self, history, text, index, hw, total_frames, target=None):
-        key, value, summaries = history[:3]
+        key, value, prefix = history[:3]
         h, w = hw
         grid = value.transpose(1, 2).reshape(value.size(0), -1, h//2, w//2)
         valid = text.abs().sum(-1) > 0
@@ -110,8 +116,8 @@ class DirectLatent(nn.Module):
         near = F.avg_pool2d(grid, 3, 1, 1, count_include_pad=False)
         q = self.local((grid + near).flatten(2).transpose(1, 2))
         q = q + self.positions(grid, index, total_frames) + self.state(state)
-        keys = torch.cat([k for k, _ in summaries] + [key], 1)
-        values = torch.cat([v for _, v in summaries] + [value], 1)
+        keys = torch.cat([k for k, _ in prefix] + [key], 1)
+        values = torch.cat([v for _, v in prefix] + [value], 1)
         q = q + F.scaled_dot_product_attention(q[:, None], keys[:, None], values[:, None])[:, 0]
         q = q + self.text_attn(q, words, words, key_padding_mask=~valid, need_weights=False)[0]
         patches = self.head(self.spatial(q)).transpose(1, 2)
