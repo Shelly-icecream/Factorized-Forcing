@@ -4,6 +4,7 @@ from pathlib import Path
 
 import torch
 from torch import nn
+from torch.utils.checkpoint import checkpoint as checkpoint_block
 from torch.nn import functional as F
 
 
@@ -119,21 +120,55 @@ class DirectLatent(nn.Module):
         keys = torch.cat([k for k, _ in prefix] + [key], 1)
         values = torch.cat([v for _, v in prefix] + [value], 1)
         q = q + F.scaled_dot_product_attention(q[:, None], keys[:, None], values[:, None])[:, 0]
-        q = q + self.text_attn(q, words, words, key_padding_mask=~valid, need_weights=False)[0]
-        patches = self.head(self.spatial(q)).transpose(1, 2)
+        features = self.refine(q, words, valid, hw)
+        patches = self.head(features).transpose(1, 2)
         return F.fold(patches, hw, 2, stride=2), kl
+
+    def refine(self, q, words, valid, hw):
+        q = q + self.text_attn(q, words, words, key_padding_mask=~valid, need_weights=False)[0]
+        return self.spatial(q)
 
 
 class WanDirectLatent(DirectLatent):
-    """Single-block student with full-width Wan 1.3B projections."""
-    def __init__(self, local_state=True):
+    """Wan spatial backbone with a shared external video history."""
+    def __init__(self, local_state=True, depth=30):
         super().__init__(width=1536, local_state=local_state)
         self.text = nn.Sequential(nn.Linear(4096, 1536), nn.GELU(approximate="tanh"),
                                   nn.Linear(1536, 1536))
         self.text_attn = nn.MultiheadAttention(1536, 12, batch_first=True)
+        if depth:
+            from wan.modules.model import WanAttentionBlock, rope_params
+
+            del self.spatial
+            self.blocks = nn.ModuleList([
+                WanAttentionBlock("t2v_cross_attn", 1536, 8960, 12, cross_attn_norm=True)
+                for _ in range(depth)
+            ])
+            self.blocks.requires_grad_(False)
+            for block in self.blocks:
+                block.modulation.requires_grad_(True)
+            freqs = torch.cat([rope_params(1024, d) for d in (44, 42, 42)], dim=1)
+            self.register_buffer("freqs", freqs, persistent=False)
+            self.register_buffer("clean_condition", torch.zeros(1, 6, 1536))
+            self.output_norm = nn.LayerNorm(1536)
+            return
+        # Old single-layer checkpoints use PyTorch's encoder layout.
         self.spatial = nn.TransformerEncoderLayer(
             1536, 12, 8960, dropout=0, activation=nn.GELU(approximate="tanh"),
             batch_first=True, norm_first=True, layer_norm_eps=1e-6)
+
+    def refine(self, q, words, valid, hw):
+        if not hasattr(self, "blocks"):
+            return super().refine(q, words, valid, hw)
+        grid = torch.tensor([[1, hw[0] // 2, hw[1] // 2]] * q.size(0))
+        lengths = valid.sum(1, dtype=torch.int32)
+        args = (self.clean_condition, None, grid, self.freqs, words, lengths)
+        for block in self.blocks:
+            if self.training:
+                q = checkpoint_block(block, q, *args, use_reentrant=False)
+            else:
+                q = block(q, *args)
+        return self.output_norm(q)
 
     @torch.no_grad()
     def initialize_wan(self, path):
@@ -150,15 +185,25 @@ class WanDirectLatent(DirectLatent):
 
             for i in (0, 2):
                 copy_linear(self.text[i], f"text_embedding.{i}")
-            copy_linear(self.spatial.linear1, "blocks.0.ffn.0")
-            copy_linear(self.spatial.linear2, "blocks.0.ffn.2")
-            for layer, kind in ((self.spatial.self_attn, "self_attn"),
-                                (self.text_attn, "cross_attn")):
-                prefix = f"blocks.0.{kind}."
-                for field in ("weight", "bias"):
-                    packed = torch.cat([read(prefix + name + "." + field) for name in "qkv"])
-                    getattr(layer, "in_proj_" + field).copy_(packed)
-                copy_linear(layer.out_proj, prefix + "o")
+            from wan.modules.model import sinusoidal_embedding_1d
+
+            # Fold Wan's clean endpoint into a constant. No noise schedule at runtime.
+            condition = sinusoidal_embedding_1d(256, torch.zeros(1)).float()
+            for name in ("time_embedding.0", "time_embedding.2", "time_projection.1"):
+                if name != "time_embedding.0":
+                    condition = F.silu(condition)
+                condition = F.linear(condition, read(name + ".weight").float(),
+                                    read(name + ".bias").float())
+            self.clean_condition.copy_(condition.reshape(1, 6, 1536))
+            for index, block in enumerate(self.blocks):
+                block.load_state_dict({
+                    name: read(f"blocks.{index}.{name}") for name in block.state_dict()
+                })
+            prefix = "blocks.0.cross_attn."
+            for field in ("weight", "bias"):
+                packed = torch.cat([read(prefix + name + "." + field) for name in "qkv"])
+                getattr(self.text_attn, "in_proj_" + field).copy_(packed)
+            copy_linear(self.text_attn.out_proj, prefix + "o")
 
 
 def main():
@@ -174,6 +219,7 @@ def main():
     parser.add_argument("--index", type=int, default=0)
     parser.add_argument("--output", default="continuation.pt")
     parser.add_argument("--wan-weights", default="wan_models/Wan2.1-T2V-1.3B/diffusion_pytorch_model.safetensors")
+    parser.add_argument("--depth", type=int, choices=range(1, 31), default=30)
     args = parser.parse_args()
     if args.frames < 1:
         parser.error("--frames must be positive")
@@ -184,8 +230,12 @@ def main():
     checkpoint = Path(args.checkpoint)
     if args.mode == "sample":
         saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
-        model_type = WanDirectLatent if "text.0.weight" in saved else DirectLatent
-        model = model_type(local_state="memory.weight_ih" in saved)
+        local_state = "memory.weight_ih" in saved
+        if "text.0.weight" in saved:
+            depth = sum(name.endswith(".modulation") for name in saved)
+            model = WanDirectLatent(local_state=local_state, depth=depth)
+        else:
+            model = DirectLatent(local_state=local_state)
         if model.local_state and "condition_norm.weight" not in saved:
             # Original local checkpoints only attended to text after sampling.
             model.condition_norm = None
@@ -210,11 +260,11 @@ def main():
                 frames.append(pred)
             torch.save(torch.stack(frames, dim=1).cpu(), args.output)
         return
-    model = WanDirectLatent()
+    model = WanDirectLatent(depth=args.depth)
     model.initialize_wan(args.wan_weights)
-    print("Initialized patch/text projections, attention and FFN from Wan block 0", flush=True)
+    print(f"Loaded {args.depth} Wan blocks with trainable modulation", flush=True)
     model.cuda()
-    opt = torch.optim.AdamW(model.parameters(), lr=2e-4)
+    opt = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=2e-4)
     loader = torch.utils.data.DataLoader(dataset, batch_size=1, shuffle=True)
     for epoch in range(args.epochs):
         for step, batch in enumerate(loader):
