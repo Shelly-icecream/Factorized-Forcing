@@ -1,5 +1,9 @@
 """Clean-frame continuation. Train on clean LMDB or roll out from a dataset seed."""
 import argparse
+import os
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel
+from torch.utils.data.distributed import DistributedSampler
 from pathlib import Path
 
 import torch
@@ -206,6 +210,20 @@ class WanDirectLatent(DirectLatent):
             copy_linear(self.text_attn.out_proj, prefix + "o")
 
 
+class TrainingStep(nn.Module):
+    """Include the recurrent history encoder in the distributed forward."""
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+
+    def forward(self, z, text, t):
+        history = None
+        for i in range(t):
+            history = self.model.remember(history, z[:, i], i, z.size(1))
+        pred, kl = self.model(history, text, t, z.shape[-2:], z.size(1), z[:, t])
+        return F.mse_loss(pred, z[:, t]) + 0.01 * kl
+
+
 def main():
     from utils.dataset import LatentLMDBDataset
     from utils.wan_wrapper import WanTextEncoder
@@ -226,7 +244,20 @@ def main():
     if not (Path(args.data) / "data.mdb").is_file():
         parser.error(f"Missing clean LMDB: {args.data}/data.mdb")
     dataset = LatentLMDBDataset(args.data)
-    encoder = WanTextEncoder().bfloat16().cuda().eval()
+    distributed = args.mode == "train" and int(os.environ.get("WORLD_SIZE", "1")) > 1
+    rank = 0
+    if distributed:
+        device = int(os.environ["LOCAL_RANK"])
+        torch.cuda.set_device(device)
+        dist.init_process_group("nccl")
+        rank = dist.get_rank()
+        # Stagger the large CPU T5 loads on a single host.
+        for worker in range(dist.get_world_size()):
+            if rank == worker:
+                encoder = WanTextEncoder().bfloat16().cuda().eval()
+            dist.barrier(device_ids=[device])
+    else:
+        encoder = WanTextEncoder().bfloat16().cuda().eval()
     checkpoint = Path(args.checkpoint)
     if args.mode == "sample":
         saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
@@ -265,25 +296,40 @@ def main():
     print(f"Loaded {args.depth} Wan blocks with trainable modulation", flush=True)
     model.cuda()
     opt = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=2e-4)
-    loader = torch.utils.data.DataLoader(dataset, batch_size=1, shuffle=True)
+    train_step = TrainingStep(model)
+    sampler = None
+    if distributed:
+        train_step = DistributedDataParallel(train_step, device_ids=[device], broadcast_buffers=False)
+        sampler = DistributedSampler(dataset, shuffle=True)
+    loader = torch.utils.data.DataLoader(dataset, batch_size=1, sampler=sampler, shuffle=sampler is None)
     for epoch in range(args.epochs):
+        if distributed:
+            sampler.set_epoch(epoch)
         for step, batch in enumerate(loader):
             z = batch["clean_latent"].cuda()
             with torch.no_grad():
                 text = encoder(batch["prompts"])["prompt_embeds"].float()
             t = torch.randint(1, z.size(1), ()).item()
-            history = None
-            for i in range(t):
-                history = model.remember(history, z[:, i], i, z.size(1))
-            pred, kl = model(history, text, t, z.shape[-2:], z.size(1), z[:, t])
-            loss = F.mse_loss(pred, z[:, t]) + 0.01 * kl
             opt.zero_grad(set_to_none=True)
+            loss = train_step(z, text, t)
             loss.backward()
             opt.step()
             if step % 100 == 0:
-                print(epoch, step, float(loss.detach()), flush=True)
-        checkpoint.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(model.state_dict(), checkpoint)
+                average = loss.detach().clone()
+                if distributed:
+                    dist.all_reduce(average)
+                    average /= dist.get_world_size()
+                if rank == 0:
+                    print(f"epoch={epoch+1} step={step+1}/{len(loader)} loss={average.item():.6f}", flush=True)
+        if rank == 0:
+            checkpoint.parent.mkdir(parents=True, exist_ok=True)
+            temporary = checkpoint.with_suffix(".pt.tmp")
+            torch.save(model.state_dict(), temporary)
+            temporary.replace(checkpoint)
+        if distributed:
+            dist.barrier()
+    if distributed:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":
