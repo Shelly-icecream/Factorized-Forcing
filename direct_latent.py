@@ -242,7 +242,24 @@ class TrainingStep(nn.Module):
         for i in range(t):
             history = self.model.remember(history, z[:, i], i, z.size(1))
         pred, kl = self.model(history, text, t, z.shape[-2:], z.size(1), z[:, t])
-        return F.mse_loss(pred, z[:, t]) + self.kl_weight * kl
+        mse = F.mse_loss(pred, z[:, t])
+        weighted_kl = self.kl_weight * kl
+        loss = mse + weighted_kl
+        return loss, torch.stack((loss, mse, kl, weighted_kl)).detach()
+
+
+def log_metrics(metrics, model, epoch, step, steps):
+    if dist.is_initialized():
+        dist.all_reduce(metrics)
+        metrics /= dist.get_world_size()
+        if dist.get_rank() != 0:
+            return
+    # DDP already synchronized gradients during backward.
+    norms = [p.grad.norm() for p in model.parameters() if p.grad is not None]
+    grad_norm = torch.stack(norms).norm().item()
+    loss, mse, kl, weighted_kl = metrics.tolist()
+    print(f"epoch={epoch} step={step}/{steps} loss={loss:.6f} mse={mse:.6f} "
+          f"kl={kl:.6f} weighted_kl={weighted_kl:.6f} grad_norm={grad_norm:.6f}", flush=True)
 
 
 @torch.inference_mode()
@@ -443,16 +460,11 @@ def main():
                 text = encoder(batch["prompts"])["prompt_embeds"].float()
             t = torch.randint(1, z.size(1), ()).item()
             opt.zero_grad(set_to_none=True)
-            loss = train_step(z, text, t)
+            loss, metrics = train_step(z, text, t)
             loss.backward()
+            if step % args.log_every == 0 or step + 1 == len(loader):
+                log_metrics(metrics, model, epoch + 1, step + 1, len(loader))
             opt.step()
-            if step % args.log_every == 0:
-                average = loss.detach().clone()
-                if distributed:
-                    dist.all_reduce(average)
-                    average /= dist.get_world_size()
-                if rank == 0:
-                    print(f"epoch={epoch+1} step={step+1}/{len(loader)} loss={average.item():.6f}", flush=True)
             global_step = epoch * len(loader) + step + 1
             if args.save_every and global_step % args.save_every == 0:
                 numbered = checkpoint.with_name(
