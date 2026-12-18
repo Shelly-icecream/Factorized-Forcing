@@ -6,6 +6,16 @@ Given a first frame and a text prompt, can a video model predict each subsequent
 
 This branch explores those questions with a prototype built on [Causal Forcing](https://github.com/thu-ml/Causal-Forcing) and [Wan 2.1 T2V 1.3B](https://huggingface.co/Wan-AI/Wan2.1-T2V-1.3B). The model samples a local state for each patch, then predicts all patches of the next clean latent frame in parallel. Each prediction becomes part of the history for the next frame. There is no iterative denoising loop.
 
+## Video demo
+
+[![Sample 2, midpoint frame. Click to open the full video.](assets/sample_2.jpg)](https://raw.githubusercontent.com/Shelly-icecream/Factorized-Forcing/direct-latent-ar/assets/sample_2.mp4)
+
+[Play or download Sample 2 (MP4)](https://raw.githubusercontent.com/Shelly-icecream/Factorized-Forcing/direct-latent-ar/assets/sample_2.mp4) · 832 × 480 · 81 frames · 16 fps · 5.06 seconds
+
+### Inference speed
+
+A separate run (Sample 1) reported **103.33 latent frames/s** on the generation progress bar for 20 predicted latents after the seed. This corresponds to about **9.68 ms per latent**. The timer excludes text encoding, VAE decoding and MP4 export. CUDA was not explicitly synchronized, so this is an approximate loop rate. Sample 2 has no recorded timing.
+
 ## Local prediction and residual refinement
 
 The local generator produces a complete clean latent first. A four-layer Transformer then predicts a correction. Both outputs have shape `[16, 60, 104]`, so you can measure what the refiner adds by comparing the two reconstruction errors.
