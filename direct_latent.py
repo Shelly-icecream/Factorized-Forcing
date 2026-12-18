@@ -255,6 +255,7 @@ def export_mp4(latents, output, fps):
         raise ValueError("Expected a single [1, T, 16, H, W] latent sequence")
     if not torch.isfinite(latents).all():
         raise ValueError("Latents contain NaN or infinity")
+    print("Decoding latents with Wan VAE...", flush=True)
     vae = WanVAEWrapper().eval().to(device="cuda", dtype=torch.bfloat16)
     video = vae.decode_to_pixel(latents.to(device="cuda", dtype=torch.bfloat16))[0]
     if not torch.isfinite(video).all():
@@ -264,6 +265,7 @@ def export_mp4(latents, output, fps):
     with NamedTemporaryFile(dir=output.parent, suffix=".mp4", delete=False) as tmp:
         temporary = Path(tmp.name)
     try:
+        print(f"Encoding MP4: {output}", flush=True)
         write_video(str(temporary), pixels, fps=fps, video_codec="libx264")
         temporary.replace(output)
     finally:
@@ -382,7 +384,11 @@ def main():
             text = encoder([row["prompts"]])["prompt_embeds"].float()
             frames = [row["clean_latent"][:1].cuda()]
             history = None
-            for t in range(1, args.frames):
+            from tqdm import tqdm
+
+            # Frame zero comes from the dataset.
+            for t in tqdm(range(1, args.frames), desc="Generating video",
+                          unit="latent", dynamic_ncols=True, disable=args.frames == 1):
                 history = model.remember(history, frames[-1], t-1, args.frames)
                 pred, _ = model(history, text, t, frames[-1].shape[-2:], args.frames)
                 frames.append(pred)
