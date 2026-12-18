@@ -1,0 +1,21 @@
+# Paths relative to repository root
+data: dataset/clean_data
+wan_weights: wan_models/Wan2.1-T2V-1.3B/diffusion_pytorch_model.safetensors
+checkpoint: checkpoints/direct_cardinal_30layers.pt
+
+# Train. Sampling infers these from the checkpoint.
+depth: 30              # 1..30
+state_dim: 32          # GRU and per-patch stochastic state
+neighborhood: cardinal # cardinal = up/down/left/right, mean = 3x3 average
+
+epochs: 1
+batch_size: 1          # per GPU
+lr: 0.0002
+kl_weight: 0.01
+log_every: 100
+
+# Sample / export
+index: 0
+frames: 21             # latent frames including the seed
+fps: 16
+output: outputs/direct_cardinal/sample_0.mp4

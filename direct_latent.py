@@ -1,5 +1,7 @@
 """Clean-frame continuation. Train on clean LMDB or roll out from a dataset seed."""
 import argparse
+import sys
+import math
 import os
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
@@ -153,8 +155,8 @@ class DirectLatent(nn.Module):
 
 class WanDirectLatent(DirectLatent):
     """Wan spatial backbone with a shared external video history."""
-    def __init__(self, local_state=True, depth=30):
-        super().__init__(width=1536, local_state=local_state)
+    def __init__(self, local_state=True, depth=30, state_dim=32):
+        super().__init__(width=1536, local_state=local_state, state_dim=state_dim)
         self.text = nn.Sequential(nn.Linear(4096, 1536), nn.GELU(approximate="tanh"),
                                   nn.Linear(1536, 1536))
         self.text_attn = nn.MultiheadAttention(1536, 12, batch_first=True)
@@ -230,8 +232,9 @@ class WanDirectLatent(DirectLatent):
 
 class TrainingStep(nn.Module):
     """Include the recurrent history encoder in the distributed forward."""
-    def __init__(self, model):
+    def __init__(self, model, kl_weight=0.01):
         super().__init__()
+        self.kl_weight = kl_weight
         self.model = model
 
     def forward(self, z, text, t):
@@ -239,7 +242,7 @@ class TrainingStep(nn.Module):
         for i in range(t):
             history = self.model.remember(history, z[:, i], i, z.size(1))
         pred, kl = self.model(history, text, t, z.shape[-2:], z.size(1), z[:, t])
-        return F.mse_loss(pred, z[:, t]) + 0.01 * kl
+        return F.mse_loss(pred, z[:, t]) + self.kl_weight * kl
 
 
 @torch.inference_mode()
@@ -268,11 +271,11 @@ def export_mp4(latents, output, fps):
     print(f"Saved {output} ({len(pixels)} frames at {fps} fps)")
 
 
-def main():
-    from utils.dataset import LatentLMDBDataset
-    from utils.wan_wrapper import WanTextEncoder
-
-    parser = argparse.ArgumentParser(description=__doc__)
+def parse_options(argv):
+    config_parser = argparse.ArgumentParser(add_help=False)
+    config_parser.add_argument("--config", type=Path)
+    options, _ = config_parser.parse_known_args(argv)
+    parser = argparse.ArgumentParser(description=__doc__, parents=[config_parser])
     parser.add_argument("mode", choices=["train", "sample", "decode"])
     parser.add_argument("--data", default="dataset/clean_data")
     parser.add_argument("--checkpoint", default="checkpoints/direct_latent.pt")
@@ -284,7 +287,42 @@ def main():
     parser.add_argument("--output", type=Path, help="Sample as .pt or .mp4, or decode to .mp4")
     parser.add_argument("--wan-weights", default="wan_models/Wan2.1-T2V-1.3B/diffusion_pytorch_model.safetensors")
     parser.add_argument("--depth", type=int, choices=range(1, 31), default=30)
-    args = parser.parse_args()
+    parser.add_argument("--lr", type=float, default=2e-4)
+    parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--kl-weight", type=float, default=0.01)
+    parser.add_argument("--log-every", type=int, default=100)
+    parser.add_argument("--state-dim", type=int, default=32)
+    parser.add_argument("--neighborhood", choices=["cardinal", "mean"], default="cardinal")
+    defaults = []
+    if options.config:
+        import yaml
+        try:
+            config = yaml.safe_load(options.config.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError) as exc:
+            parser.error(str(exc))
+        if not isinstance(config, dict):
+            parser.error("Expected a YAML mapping")
+        allowed = {name for action in parser._actions for name in action.option_strings}
+        for key, value in config.items():
+            flag = "--" + str(key).replace("_", "-")
+            if flag not in allowed or flag in ("--config", "--help"):
+                parser.error(f"Unknown config key: {key}")
+            if value is not None:
+                defaults.append(f"{flag}={value}")
+    # Parsing twice-specified options in order keeps CLI overrides and type checks.
+    args = parser.parse_args(defaults + argv)
+    if min(args.epochs, args.batch_size, args.log_every, args.state_dim) < 1 or args.index < 0:
+        parser.error("Expected positive counts and a nonnegative index")
+    if not math.isfinite(args.lr) or args.lr <= 0 or not math.isfinite(args.kl_weight) or args.kl_weight < 0:
+        parser.error("Expected finite lr > 0 and kl_weight >= 0")
+    return parser, args
+
+
+def main():
+    from utils.dataset import LatentLMDBDataset
+    from utils.wan_wrapper import WanTextEncoder
+
+    parser, args = parse_options(sys.argv[1:])
     if args.fps < 1:
         parser.error("--fps must be positive")
     if args.mode == "decode":
@@ -317,12 +355,13 @@ def main():
     checkpoint = Path(args.checkpoint)
     if args.mode == "sample":
         saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        state_dim = saved["state.weight"].size(1)
         local_state = "memory.weight_ih" in saved
         if "text.0.weight" in saved:
             depth = sum(name.endswith(".modulation") for name in saved)
-            model = WanDirectLatent(local_state=local_state, depth=depth)
+            model = WanDirectLatent(local_state=local_state, depth=depth, state_dim=state_dim)
         else:
-            model = DirectLatent(local_state=local_state)
+            model = DirectLatent(local_state=local_state, state_dim=state_dim)
         if model.local_state and "direction_proj.weight" not in saved:
             model.direction_proj = None
         if model.local_state and "condition_norm.weight" not in saved:
@@ -358,17 +397,19 @@ def main():
         else:
             torch.save(latents, output)
         return
-    model = WanDirectLatent(depth=args.depth)
+    model = WanDirectLatent(depth=args.depth, state_dim=args.state_dim)
+    if args.neighborhood == "mean":
+        model.direction_proj = None
     model.initialize_wan(args.wan_weights)
     print(f"Loaded {args.depth} Wan blocks with trainable modulation", flush=True)
     model.cuda()
-    opt = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=2e-4)
-    train_step = TrainingStep(model)
+    opt = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=args.lr)
+    train_step = TrainingStep(model, args.kl_weight)
     sampler = None
     if distributed:
         train_step = DistributedDataParallel(train_step, device_ids=[device], broadcast_buffers=False)
         sampler = DistributedSampler(dataset, shuffle=True)
-    loader = torch.utils.data.DataLoader(dataset, batch_size=1, sampler=sampler, shuffle=sampler is None)
+    loader = torch.utils.data.DataLoader(dataset, batch_size=args.batch_size, sampler=sampler, shuffle=sampler is None)
     for epoch in range(args.epochs):
         if distributed:
             sampler.set_epoch(epoch)
@@ -381,7 +422,7 @@ def main():
             loss = train_step(z, text, t)
             loss.backward()
             opt.step()
-            if step % 100 == 0:
+            if step % args.log_every == 0:
                 average = loss.detach().clone()
                 if distributed:
                     dist.all_reduce(average)
