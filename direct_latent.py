@@ -22,6 +22,7 @@ class DirectLatent(nn.Module):
             # Independent recurrence at each patch; no spatial mixing until sampling.
             self.memory = nn.GRUCell(width, state_dim)
             self.memory_proj = nn.Linear(state_dim, width)
+            self.direction_proj = nn.Linear(4 * state_dim, width)
             self.condition_norm = nn.LayerNorm(width)
         self.pos = nn.Linear(4, width)
         self.text = nn.Linear(text_dim, width)
@@ -70,12 +71,29 @@ class DirectLatent(nn.Module):
         memory = self.memory(tokens.flatten(0, 1), previous)
         return key, value, prefix, memory.view(*tokens.shape[:2], -1)
 
+    @staticmethod
+    def cardinal_neighbors(spatial):
+        # Fixed channel order: up, down, left, right. Off-grid neighbors are zero.
+        padded = F.pad(spatial, (1, 1, 1, 1))
+        return torch.cat((
+            padded[:, :, :-2, 1:-1],
+            padded[:, :, 2:, 1:-1],
+            padded[:, :, 1:-1, :-2],
+            padded[:, :, 1:-1, 2:],
+        ), dim=1)
+
     def local_context(self, memory, grid, index, total_frames, words, valid):
         h, w = grid.shape[-2:]
         spatial = memory.transpose(1, 2).reshape(memory.size(0), -1, h, w)
-        neighbors = F.avg_pool2d(spatial, 3, 1, 1, count_include_pad=False)
+        if self.direction_proj is None:
+            # Preserve the original context for previously trained checkpoints.
+            neighbors = F.avg_pool2d(spatial, 3, 1, 1, count_include_pad=False)
+            projection = self.memory_proj
+        else:
+            neighbors = self.cardinal_neighbors(spatial)
+            projection = self.direction_proj
         center = self.memory_proj(memory) + self.positions(grid, index, total_frames)
-        nearby = self.memory_proj(neighbors.flatten(2).transpose(1, 2))
+        nearby = projection(neighbors.flatten(2).transpose(1, 2))
         if self.condition_norm is not None:
             # Each patch selects relevant prompt tokens before either distribution head.
             query = self.condition_norm(center + nearby)
@@ -305,6 +323,8 @@ def main():
             model = WanDirectLatent(local_state=local_state, depth=depth)
         else:
             model = DirectLatent(local_state=local_state)
+        if model.local_state and "direction_proj.weight" not in saved:
+            model.direction_proj = None
         if model.local_state and "condition_norm.weight" not in saved:
             # Original local checkpoints only attended to text after sampling.
             model.condition_norm = None
