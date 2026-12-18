@@ -138,6 +138,10 @@ class DirectLatent(nn.Module):
         state = mu + torch.randn_like(mu) * logstd.exp()
         if not self.local_state:
             state = state[:, None]
+        return self.generate(history, context, state, grid, words, valid, index, total_frames, hw, kl)
+
+    def generate(self, history, context, state, grid, words, valid, index, total_frames, hw, kl):
+        key, value, prefix = history[:3]
         near = F.avg_pool2d(grid, 3, 1, 1, count_include_pad=False)
         q = self.local((grid + near).flatten(2).transpose(1, 2))
         q = q + self.positions(grid, index, total_frames) + self.state(state)
@@ -151,6 +155,40 @@ class DirectLatent(nn.Module):
     def refine(self, q, words, valid, hw):
         q = q + self.text_attn(q, words, words, key_padding_mask=~valid, need_weights=False)[0]
         return self.spatial(q)
+
+
+class LocalResidual(DirectLatent):
+    """Predict a clean patch locally, then correct it using spatial and text attention."""
+    def __init__(self, width=384, depth=4, state_dim=32):
+        super().__init__(width=width, state_dim=state_dim)
+        self.local = nn.Sequential(
+            nn.Linear(4 * width, width), nn.GELU(), nn.Linear(width, 64))
+        self.spatial = nn.ModuleList([
+            nn.TransformerDecoderLayer(width, 8, width * 4, dropout=0,
+                                       activation="gelu", batch_first=True, norm_first=True)
+            for _ in range(depth)
+        ])
+        self.residual_norm = nn.LayerNorm(width)
+        nn.init.zeros_(self.head.weight)
+        nn.init.zeros_(self.head.bias)
+
+    def generate(self, history, context, state, grid, words, valid, index, total_frames, hw, kl):
+        key, value, prefix = history[:3]
+        local_input = torch.cat((context, value, self.state(state)), dim=-1)
+        patches = self.local(local_input)
+        coarse = F.fold(patches.transpose(1, 2), hw, 2, stride=2)
+
+        # Only the clean draft enters the refiner, alongside history and text.
+        q = self.patch(coarse).flatten(2).transpose(1, 2)
+        q = q + self.positions(grid, index, total_frames)
+        keys = torch.cat([k for k, _ in prefix] + [key], 1)
+        values = torch.cat([v for _, v in prefix] + [value], 1)
+        q = q + F.scaled_dot_product_attention(q[:, None], keys[:, None], values[:, None])[:, 0]
+        for block in self.spatial:
+            q = block(q, words, memory_key_padding_mask=~valid)
+        delta = self.head(self.residual_norm(q))
+        final = coarse + F.fold(delta.transpose(1, 2), hw, 2, stride=2)
+        return final, kl, coarse
 
 
 class WanDirectLatent(DirectLatent):
@@ -232,8 +270,9 @@ class WanDirectLatent(DirectLatent):
 
 class TrainingStep(nn.Module):
     """Include the recurrent history encoder in the distributed forward."""
-    def __init__(self, model, kl_weight=0.01):
+    def __init__(self, model, kl_weight=0.01, coarse_weight=1.0):
         super().__init__()
+        self.coarse_weight = coarse_weight
         self.kl_weight = kl_weight
         self.model = model
 
@@ -241,11 +280,12 @@ class TrainingStep(nn.Module):
         history = None
         for i in range(t):
             history = self.model.remember(history, z[:, i], i, z.size(1))
-        pred, kl = self.model(history, text, t, z.shape[-2:], z.size(1), z[:, t])
+        pred, kl, *draft = self.model(history, text, t, z.shape[-2:], z.size(1), z[:, t])
         mse = F.mse_loss(pred, z[:, t])
         weighted_kl = self.kl_weight * kl
-        loss = mse + weighted_kl
-        return loss, torch.stack((loss, mse, kl, weighted_kl)).detach()
+        coarse_mse = F.mse_loss(draft[0], z[:, t]) if draft else mse.new_zeros(())
+        loss = mse + weighted_kl + self.coarse_weight * coarse_mse
+        return loss, torch.stack((loss, mse, kl, weighted_kl, coarse_mse)).detach()
 
 
 def log_metrics(metrics, model, epoch, step, steps):
@@ -257,9 +297,9 @@ def log_metrics(metrics, model, epoch, step, steps):
     # DDP already synchronized gradients during backward.
     norms = [p.grad.norm() for p in model.parameters() if p.grad is not None]
     grad_norm = torch.stack(norms).norm().item()
-    loss, mse, kl, weighted_kl = metrics.tolist()
+    loss, mse, kl, weighted_kl, coarse_mse = metrics.tolist()
     print(f"epoch={epoch} step={step}/{steps} loss={loss:.6f} mse={mse:.6f} "
-          f"kl={kl:.6f} weighted_kl={weighted_kl:.6f} grad_norm={grad_norm:.6f}", flush=True)
+          f"coarse_mse={coarse_mse:.6f} kl={kl:.6f} weighted_kl={weighted_kl:.6f} grad_norm={grad_norm:.6f}", flush=True)
 
 
 @torch.inference_mode()
@@ -305,7 +345,10 @@ def parse_options(argv):
     parser.add_argument("--fps", type=int, default=16)
     parser.add_argument("--output", type=Path, help="Sample as .pt or .mp4, or decode to .mp4")
     parser.add_argument("--wan-weights", default="wan_models/Wan2.1-T2V-1.3B/diffusion_pytorch_model.safetensors")
-    parser.add_argument("--depth", type=int, choices=range(1, 31), default=30)
+    parser.add_argument("--architecture", choices=["residual", "wan"], default="residual")
+    parser.add_argument("--depth", type=int, choices=range(1, 31))
+    parser.add_argument("--width", type=int, default=384)
+    parser.add_argument("--coarse-weight", type=float, default=1.0)
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--kl-weight", type=float, default=0.01)
@@ -323,6 +366,9 @@ def parse_options(argv):
             parser.error(str(exc))
         if not isinstance(config, dict):
             parser.error("Expected a YAML mapping")
+        # Older Wan configs predate the architecture field.
+        if "wan_weights" in config and "architecture" not in config:
+            defaults.append("--architecture=wan")
         allowed = {name for action in parser._actions for name in action.option_strings}
         for key, value in config.items():
             flag = "--" + str(key).replace("_", "-")
@@ -334,6 +380,10 @@ def parse_options(argv):
     args = parser.parse_args(defaults + argv)
     if args.save_every < 0:
         parser.error("--save-every must be nonnegative")
+    if args.depth is None:
+        args.depth = 4 if args.architecture == "residual" else 30
+    if args.width <= 0 or args.width % 8 or not math.isfinite(args.coarse_weight) or args.coarse_weight < 0:
+        parser.error("width must be a positive multiple of 8 and coarse_weight finite and nonnegative")
     if min(args.epochs, args.batch_size, args.log_every, args.state_dim) < 1 or args.index < 0:
         parser.error("Expected positive counts and a nonnegative index")
     if not math.isfinite(args.lr) or args.lr <= 0 or not math.isfinite(args.kl_weight) or args.kl_weight < 0:
@@ -394,7 +444,10 @@ def main():
         saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
         state_dim = saved["state.weight"].size(1)
         local_state = "memory.weight_ih" in saved
-        if "text.0.weight" in saved:
+        if "residual_norm.weight" in saved:
+            depth = sum(k.startswith("spatial.") and k.endswith("linear1.weight") for k in saved)
+            model = LocalResidual(saved["patch.weight"].size(0), depth, state_dim)
+        elif "text.0.weight" in saved:
             depth = sum(name.endswith(".modulation") for name in saved)
             model = WanDirectLatent(local_state=local_state, depth=depth, state_dim=state_dim)
         else:
@@ -425,7 +478,7 @@ def main():
             for t in tqdm(range(1, args.frames), desc="Generating video",
                           unit="latent", dynamic_ncols=True, disable=args.frames == 1):
                 history = model.remember(history, frames[-1], t-1, args.frames)
-                pred, _ = model(history, text, t, frames[-1].shape[-2:], args.frames)
+                pred, *_ = model(history, text, t, frames[-1].shape[-2:], args.frames)
                 frames.append(pred)
             latents = torch.stack(frames, dim=1).cpu()
         output = args.output or Path("continuation.pt")
@@ -438,14 +491,17 @@ def main():
         else:
             torch.save(latents, output)
         return
-    model = WanDirectLatent(depth=args.depth, state_dim=args.state_dim)
+    if args.architecture == "residual":
+        model = LocalResidual(args.width, args.depth, args.state_dim)
+        print(f"Local draft + {args.depth} residual blocks, width={args.width}", flush=True)
+    else:
+        model = WanDirectLatent(depth=args.depth, state_dim=args.state_dim)
+        model.initialize_wan(args.wan_weights)
     if args.neighborhood == "mean":
         model.direction_proj = None
-    model.initialize_wan(args.wan_weights)
-    print(f"Loaded {args.depth} Wan blocks with trainable modulation", flush=True)
     model.cuda()
     opt = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=args.lr)
-    train_step = TrainingStep(model, args.kl_weight)
+    train_step = TrainingStep(model, args.kl_weight, args.coarse_weight)
     sampler = None
     if distributed:
         train_step = DistributedDataParallel(train_step, device_ids=[device], broadcast_buffers=False)
