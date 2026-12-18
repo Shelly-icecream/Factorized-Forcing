@@ -224,21 +224,59 @@ class TrainingStep(nn.Module):
         return F.mse_loss(pred, z[:, t]) + 0.01 * kl
 
 
+@torch.inference_mode()
+def export_mp4(latents, output, fps):
+    from tempfile import NamedTemporaryFile
+    from torchvision.io import write_video
+    from utils.wan_wrapper import WanVAEWrapper
+
+    if latents.ndim != 5 or latents.shape[0] != 1 or latents.shape[2] != 16:
+        raise ValueError("Expected a single [1, T, 16, H, W] latent sequence")
+    if not torch.isfinite(latents).all():
+        raise ValueError("Latents contain NaN or infinity")
+    vae = WanVAEWrapper().eval().to(device="cuda", dtype=torch.bfloat16)
+    video = vae.decode_to_pixel(latents.to(device="cuda", dtype=torch.bfloat16))[0]
+    if not torch.isfinite(video).all():
+        raise ValueError("VAE output contains NaN or infinity")
+    pixels = video.add_(1).mul_(127.5).round_().byte().permute(0, 2, 3, 1).contiguous().cpu()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=output.parent, suffix=".mp4", delete=False) as tmp:
+        temporary = Path(tmp.name)
+    try:
+        write_video(str(temporary), pixels, fps=fps, video_codec="libx264")
+        temporary.replace(output)
+    finally:
+        temporary.unlink(missing_ok=True)
+    print(f"Saved {output} ({len(pixels)} frames at {fps} fps)")
+
+
 def main():
     from utils.dataset import LatentLMDBDataset
     from utils.wan_wrapper import WanTextEncoder
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["train", "sample"])
+    parser.add_argument("mode", choices=["train", "sample", "decode"])
     parser.add_argument("--data", default="dataset/clean_data")
     parser.add_argument("--checkpoint", default="checkpoints/direct_latent.pt")
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--frames", type=int, default=12)
     parser.add_argument("--index", type=int, default=0)
-    parser.add_argument("--output", default="continuation.pt")
+    parser.add_argument("--input", type=Path, help="Existing latent .pt for decode")
+    parser.add_argument("--fps", type=int, default=16)
+    parser.add_argument("--output", type=Path, help="Sample as .pt or .mp4, or decode to .mp4")
     parser.add_argument("--wan-weights", default="wan_models/Wan2.1-T2V-1.3B/diffusion_pytorch_model.safetensors")
     parser.add_argument("--depth", type=int, choices=range(1, 31), default=30)
     args = parser.parse_args()
+    if args.fps < 1:
+        parser.error("--fps must be positive")
+    if args.mode == "decode":
+        if args.input is None or args.input.suffix.lower() != ".pt":
+            parser.error("decode requires --input FILE.pt")
+        output = args.output or args.input.with_suffix(".mp4")
+        if output.suffix.lower() != ".mp4":
+            parser.error("decode requires an MP4 output")
+        export_mp4(torch.load(args.input, map_location="cpu", weights_only=True), output, args.fps)
+        return
     if args.frames < 1:
         parser.error("--frames must be positive")
     if not (Path(args.data) / "data.mdb").is_file():
@@ -289,7 +327,16 @@ def main():
                 history = model.remember(history, frames[-1], t-1, args.frames)
                 pred, _ = model(history, text, t, frames[-1].shape[-2:], args.frames)
                 frames.append(pred)
-            torch.save(torch.stack(frames, dim=1).cpu(), args.output)
+            latents = torch.stack(frames, dim=1).cpu()
+        output = args.output or Path("continuation.pt")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        if output.suffix.lower() == ".mp4":
+            # Release the text encoder and backbone before loading the VAE.
+            del model, encoder, frames, history, text
+            torch.cuda.empty_cache()
+            export_mp4(latents, output, args.fps)
+        else:
+            torch.save(latents, output)
         return
     model = WanDirectLatent(depth=args.depth)
     model.initialize_wan(args.wan_weights)
