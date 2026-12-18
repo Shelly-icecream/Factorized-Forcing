@@ -13,6 +13,7 @@ batch_size: 1          # per GPU
 lr: 0.0002
 kl_weight: 0.01
 log_every: 100
+save_every: 500        # global optimizer steps, 0 disables numbered saves
 
 # Sample / export
 index: 0

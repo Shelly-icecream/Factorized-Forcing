@@ -292,6 +292,8 @@ def parse_options(argv):
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--kl-weight", type=float, default=0.01)
+    parser.add_argument("--save-every", type=int, default=0,
+                        help="Save numbered weights every N optimizer steps (0 disables)")
     parser.add_argument("--log-every", type=int, default=100)
     parser.add_argument("--state-dim", type=int, default=32)
     parser.add_argument("--neighborhood", choices=["cardinal", "mean"], default="cardinal")
@@ -313,11 +315,27 @@ def parse_options(argv):
                 defaults.append(f"{flag}={value}")
     # Parsing twice-specified options in order keeps CLI overrides and type checks.
     args = parser.parse_args(defaults + argv)
+    if args.save_every < 0:
+        parser.error("--save-every must be nonnegative")
     if min(args.epochs, args.batch_size, args.log_every, args.state_dim) < 1 or args.index < 0:
         parser.error("Expected positive counts and a nonnegative index")
     if not math.isfinite(args.lr) or args.lr <= 0 or not math.isfinite(args.kl_weight) or args.kl_weight < 0:
         parser.error("Expected finite lr > 0 and kl_weight >= 0")
     return parser, args
+
+
+def save_weights(model, path, rank, distributed):
+    if rank == 0:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.name + ".tmp")
+        try:
+            torch.save(model.state_dict(), temporary)
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        print(f"Saved checkpoint {path}", flush=True)
+    if distributed:
+        dist.barrier()
 
 
 def main():
@@ -435,13 +453,13 @@ def main():
                     average /= dist.get_world_size()
                 if rank == 0:
                     print(f"epoch={epoch+1} step={step+1}/{len(loader)} loss={average.item():.6f}", flush=True)
-        if rank == 0:
-            checkpoint.parent.mkdir(parents=True, exist_ok=True)
-            temporary = checkpoint.with_suffix(".pt.tmp")
-            torch.save(model.state_dict(), temporary)
-            temporary.replace(checkpoint)
-        if distributed:
-            dist.barrier()
+            global_step = epoch * len(loader) + step + 1
+            if args.save_every and global_step % args.save_every == 0:
+                numbered = checkpoint.with_name(
+                    f"{checkpoint.stem}_step{global_step:06d}{checkpoint.suffix}"
+                )
+                save_weights(model, numbered, rank, distributed)
+        save_weights(model, checkpoint, rank, distributed)
     if distributed:
         dist.destroy_process_group()
 
